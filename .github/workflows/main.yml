@@ -6,15 +6,24 @@ on:
 jobs:
   build:
     runs-on: windows-latest
+    env:
+      CL: /D_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS
     steps:
       - uses: actions/checkout@v4
+
       - uses: subosito/flutter-action@v2
         with:
           channel: 'stable'
+
       - uses: dtolnay/rust-toolchain@stable
-      - run: flutter pub get
-      - run: flutter build windows --release
+
+      - name: Build Windows
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter build windows --release
+
       - uses: actions/upload-artifact@v4
         with:
           name: LocalSend-Chat-Windows-Release
-          path: build/windows/x64/runner/Release/
+          path: app/build/windows/x64/runner/Release/
