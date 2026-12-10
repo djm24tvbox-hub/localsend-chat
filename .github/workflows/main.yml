@@ -5,11 +5,14 @@ on:
 
 jobs:
   build:
-    runs-on: windows-latest
+    runs-on: windows-2022
     env:
       CL: /D_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS
     steps:
       - uses: actions/checkout@v4
+
+      - name: Ensure AppData exists
+        run: New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\AppData\Local" | Out-Null
 
       - uses: subosito/flutter-action@v2
         with:
