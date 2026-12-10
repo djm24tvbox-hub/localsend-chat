@@ -1,29 +1,107 @@
+import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:collection/collection.dart';
 import 'package:common/model/dto/chat_message_dto.dart';
+import 'package:flutter/services.dart';
 import 'package:localsend_app/model/chat_message.dart';
 import 'package:localsend_app/model/chat_conversation.dart';
 import 'package:localsend_app/model/chat_group.dart';
 import 'package:localsend_app/provider/persistence_provider.dart';
+import 'package:localsend_app/provider/settings_provider.dart';
 import 'package:logging/logging.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:refena_flutter/refena_flutter.dart';
 import 'package:uuid/uuid.dart';
+import 'package:window_manager/window_manager.dart';
+import 'package:windows_taskbar/windows_taskbar.dart';
 
 final _logger = Logger('ChatProvider');
 const _uuid = Uuid();
 
+Future<void> _notifyIncomingMessage() async {
+  try {
+    await SystemSound.play(SystemSoundType.alert);
+    if (Platform.isWindows) {
+      await WindowsTaskbar.setFlashTaskbarApp(
+        mode: TaskbarFlashMode.all | TaskbarFlashMode.timernofg,
+        timeout: const Duration(milliseconds: 500),
+      );
+      final isMinimized = await windowManager.isMinimized();
+      if (isMinimized) {
+        await windowManager.restore();
+      }
+      await windowManager.show();
+      await windowManager.focus();
+    }
+  } catch (e) {
+    _logger.warning('Failed to trigger notification', e);
+  }
+}
+
+Future<String?> _saveIncomingFile(String? customDestination, String? fileName, String? fileData) async {
+  if (fileName == null || fileData == null || fileData.isEmpty) {
+    return null;
+  }
+  try {
+    Directory? targetDir;
+    if (customDestination != null && customDestination.isNotEmpty) {
+      final dir = Directory(customDestination);
+      if (await dir.exists()) {
+        targetDir = dir;
+      }
+    }
+    targetDir ??= await getDownloadsDirectory();
+    if (targetDir == null) return null;
+
+    var base64Str = fileData;
+    if (base64Str.contains(',')) {
+      base64Str = base64Str.split(',').last;
+    }
+
+    final bytes = base64Decode(base64Str);
+    var filePath = '${targetDir.path}${Platform.pathSeparator}$fileName';
+    var file = File(filePath);
+
+    int counter = 1;
+    final dotIndex = fileName.lastIndexOf('.');
+    final nameWithoutExt = dotIndex != -1 ? fileName.substring(0, dotIndex) : fileName;
+    final ext = dotIndex != -1 ? fileName.substring(dotIndex) : '';
+
+    while (await file.exists()) {
+      filePath = '${targetDir.path}${Platform.pathSeparator}$nameWithoutExt ($counter)$ext';
+      file = File(filePath);
+      counter++;
+    }
+
+    await file.writeAsBytes(bytes);
+    _logger.info('Saved incoming chat file to: $filePath');
+    return filePath;
+  } catch (e) {
+    _logger.warning('Failed to save incoming chat file', e);
+    return null;
+  }
+}
+
 final chatProvider = ReduxProvider<ChatService, List<ChatConversation>>(
-  (ref) => ChatService(ref.read(persistenceProvider)),
+  (ref) => ChatService(
+    ref.read(persistenceProvider),
+    () => ref.read(settingsProvider).destination,
+  ),
 );
 
 final chatGroupProvider = ReduxProvider<ChatGroupService, List<ChatGroup>>(
-  (ref) => ChatGroupService(ref.read(persistenceProvider)),
+  (ref) => ChatGroupService(
+    ref.read(persistenceProvider),
+    () => ref.read(settingsProvider).destination,
+  ),
 );
 
 class ChatService extends ReduxNotifier<List<ChatConversation>> {
   final PersistenceService _persistence;
-  ChatService(this._persistence);
+  final String? Function() _getDestination;
+  ChatService(this._persistence, this._getDestination);
 
   @override
   List<ChatConversation> init() => _persistence.getChatHistory();
@@ -31,7 +109,8 @@ class ChatService extends ReduxNotifier<List<ChatConversation>> {
 
 class ChatGroupService extends ReduxNotifier<List<ChatGroup>> {
   final PersistenceService _persistence;
-  ChatGroupService(this._persistence);
+  final String? Function() _getDestination;
+  ChatGroupService(this._persistence, this._getDestination);
 
   @override
   List<ChatGroup> init() => _persistence.getChatGroupHistory();
@@ -85,10 +164,11 @@ class ReceiveChatMessageAction extends AsyncReduxAction<ChatService, List<ChatCo
 
   @override
   Future<List<ChatConversation>> reduce() async {
-    // Group messages are handled by ChatController directly via chatGroupProvider.
     if (dto.groupId != null) {
       return state;
     }
+
+    final savedPath = await _saveIncomingFile(notifier._getDestination(), dto.fileName, dto.fileData);
 
     final conv = state.firstWhereOrNull((c) => c.deviceFingerprint == dto.senderFingerprint);
     final msg = ChatMessage(
@@ -96,6 +176,7 @@ class ReceiveChatMessageAction extends AsyncReduxAction<ChatService, List<ChatCo
       timestamp: DateTime.fromMillisecondsSinceEpoch(dto.timestamp),
       senderAlias: dto.senderAlias, fileName: dto.fileName, fileSize: dto.fileSize,
       fileType: dto.fileType, fileData: dto.fileData,
+      filePath: savedPath, fileDownloaded: savedPath != null,
     );
     final updated = <ChatConversation>[];
     if (conv != null) {
@@ -108,6 +189,7 @@ class ReceiveChatMessageAction extends AsyncReduxAction<ChatService, List<ChatCo
     for (final c in state) { if (c.deviceFingerprint != dto.senderFingerprint) updated.add(c); }
     final result = List<ChatConversation>.unmodifiable(updated);
     await notifier._persistence.setChatHistory(result);
+    await _notifyIncomingMessage();
     return result;
   }
 }
@@ -195,8 +277,6 @@ class ReceiveGroupMessageAction extends AsyncReduxAction<ChatGroupService, List<
     final updated = List<ChatGroup>.from(state);
 
     if (idx == -1) {
-      // Auto-create group if we receive a message for an unknown group.
-      // This happens when another user adds us to their group.
       final newGroup = ChatGroup(
         id: dto.groupId!, name: 'Group (${dto.senderAlias})',
         adminFingerprint: dto.senderFingerprint,
@@ -207,12 +287,15 @@ class ReceiveGroupMessageAction extends AsyncReduxAction<ChatGroupService, List<
       idx = updated.length - 1;
     }
 
+    final savedPath = await _saveIncomingFile(notifier._getDestination(), dto.fileName, dto.fileData);
+
     final msg = ChatMessage(
       id: _uuid.v4(), message: dto.message, isFromMe: false,
       timestamp: DateTime.fromMillisecondsSinceEpoch(dto.timestamp),
       senderAlias: dto.senderAlias, groupId: dto.groupId,
       fileName: dto.fileName, fileSize: dto.fileSize, fileType: dto.fileType,
       fileData: dto.fileData,
+      filePath: savedPath, fileDownloaded: savedPath != null,
     );
 
     updated[idx] = updated[idx].copyWith(
@@ -220,6 +303,7 @@ class ReceiveGroupMessageAction extends AsyncReduxAction<ChatGroupService, List<
       lastActivity: msg.timestamp,
     );
     await notifier._persistence.setChatGroupHistory(updated);
+    await _notifyIncomingMessage();
     return updated;
   }
 }
