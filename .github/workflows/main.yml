@@ -24,7 +24,7 @@ jobs:
         working-directory: app
         run: |
           flutter pub get
-          flutter build windows --release
+          flutter build windows --release --verbose
 
       - uses: actions/upload-artifact@v4
         with:
