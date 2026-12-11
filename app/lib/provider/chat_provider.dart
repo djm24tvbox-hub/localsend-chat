@@ -24,7 +24,7 @@ Future<void> _notifyIncomingMessage() async {
   try {
     await SystemSound.play(SystemSoundType.alert);
     if (Platform.isWindows) {
-      await WindowsTaskbar.setFlashTaskbarApp(
+      await WindowsTaskbar.setFlashTaskbarAppIcon(
         mode: TaskbarFlashMode.all | TaskbarFlashMode.timernofg,
         timeout: const Duration(milliseconds: 500),
       );
