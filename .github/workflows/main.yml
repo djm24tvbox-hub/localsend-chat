@@ -38,11 +38,6 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      # Obezbedjuje dumpbin za proveru zavisnosti
-      - uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x64
-
       - name: Build Windows (Release)
         working-directory: app
         run: |
@@ -58,6 +53,11 @@ jobs:
           Copy-Item scripts/windows/x64/msvcp140.dll     "$env:RELEASE_DIR/"
           Copy-Item scripts/windows/x64/vcruntime140.dll "$env:RELEASE_DIR/"
           Copy-Item scripts/windows/x64/vcruntime140_1.dll "$env:RELEASE_DIR/"
+
+      # Obezbedjuje dumpbin za proveru zavisnosti (posle build-a, da ne utice na Flutter/Rust)
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
 
       - name: Verify no debug runtime dependencies
         run: |
