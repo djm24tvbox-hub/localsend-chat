@@ -2,13 +2,29 @@ name: Build Windows Release
 
 on:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (npr. v1.17.0-chat.1). Prazno = samo build, bez GitHub Release-a."
+        required: false
+        default: ""
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
 
 jobs:
   build:
     runs-on: windows-latest
     env:
       CL: /D_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS
+      RELEASE_DIR: app/build/windows/x64/runner/Release
+      RELEASE_TAG: ${{ github.event.inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || '' }}
     steps:
+      - name: Fix long file paths
+        run: git config --system core.longpaths true
+
       - uses: actions/checkout@v4
 
       - name: Prepare missing folders and dummy msix helper
@@ -22,13 +38,66 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Build Windows
+      # Obezbedjuje dumpbin za proveru zavisnosti
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Build Windows (Release)
         working-directory: app
         run: |
           flutter pub get
           flutter build windows --release
 
+      - name: Create empty settings.json
+        run: Set-Content -Path "$env:RELEASE_DIR/settings.json" -Value "{}"
+
+      # Release (ne debug!) Visual C++ runtime - program radi i bez instaliranog VC++ Redistributable
+      - name: Add release VC++ runtime DLLs
+        run: |
+          Copy-Item scripts/windows/x64/msvcp140.dll     "$env:RELEASE_DIR/"
+          Copy-Item scripts/windows/x64/vcruntime140.dll "$env:RELEASE_DIR/"
+          Copy-Item scripts/windows/x64/vcruntime140_1.dll "$env:RELEASE_DIR/"
+
+      - name: Verify no debug runtime dependencies
+        run: |
+          $bad = 'msvcp140d.dll','vcruntime140d.dll','vcruntime140_1d.dll','ucrtbased.dll','concrt140d.dll'
+          $failed = $false
+          Get-ChildItem -Path $env:RELEASE_DIR -Recurse -Include *.exe,*.dll | ForEach-Object {
+            $deps = dumpbin /nologo /dependents $_.FullName | ForEach-Object { $_.Trim().ToLower() }
+            $hits = $deps | Where-Object { $bad -contains $_ }
+            if ($hits) {
+              Write-Host "::error file=$($_.Name)::$($_.Name) zavisi od debug runtime-a: $($hits -join ', ')"
+              $failed = $true
+            } else {
+              Write-Host "OK  $($_.Name)"
+            }
+          }
+          foreach ($b in $bad) {
+            if (Test-Path (Join-Path $env:RELEASE_DIR $b)) {
+              Write-Host "::error::Debug DLL $b se nalazi u paketu"
+              $failed = $true
+            }
+          }
+          if ($failed) { exit 1 }
+
+      - name: Zip
+        run: Compress-Archive -Path "$env:RELEASE_DIR/*" -DestinationPath LocalSend-Chat-Windows-x64.zip
+
       - uses: actions/upload-artifact@v4
         with:
           name: LocalSend-Chat-Windows-Release
-          path: app/build/windows/x64/runner/Release/
+          path: LocalSend-Chat-Windows-x64.zip
+
+      - name: Create GitHub Release
+        if: env.RELEASE_TAG != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: LocalSend Chat ${{ env.RELEASE_TAG }}
+          target_commitish: ${{ github.sha }}
+          body: |
+            Windows x64 release build.
+            - Koristi release Visual C++ runtime (msvcp140.dll, vcruntime140.dll, vcruntime140_1.dll) - nema vise zavisnosti od msvcp140d.dll.
+            - Raspakujte zip i pokrenite `localsend_app.exe`.
+          files: LocalSend-Chat-Windows-x64.zip
